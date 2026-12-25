@@ -692,6 +692,53 @@ def _synthesize_kokoro(text: str, voice: str | None = None) -> str | None:
         return None
 
 
+# Phonon-31m TTS (Gradium, Apache-2.0, on-device, 31M params).
+# Optional engine: VOICE_TTS_ENGINE=phonon. The ptts package is imported
+# lazily and is NOT in requirements.txt; if it is missing or synthesis
+# fails, say() falls back to native macOS speech. Default stays Kokoro.
+_phonon_tts_instance = None
+_phonon_tts_failed = False
+
+
+def _get_phonon_tts():
+    """Lazily load Phonon-31m TTS model; None (once) on failure."""
+    global _phonon_tts_instance, _phonon_tts_failed
+    if _phonon_tts_failed:
+        return None
+    if _phonon_tts_instance is not None:
+        return _phonon_tts_instance
+    try:
+        import ptts
+        # hf://gradium/phonon-31m-en, English, q8 quantized (64MB)
+        _phonon_tts_instance = ptts.TTS("hf://gradium/phonon-31m-en", lang="en", quant="q8")
+        log("Phonon-31m TTS initialized successfully")
+        return _phonon_tts_instance
+    except Exception as e:  # noqa: BLE001
+        log(f"Phonon initialization failed ({e}), falling back to native say")
+        _phonon_tts_failed = True
+        return None
+
+
+def _synthesize_phonon(text: str, voice: str | None = None) -> str | None:
+    """Synthesize text using Phonon-31m, caching common phrases. Returns wav path."""
+    tts = _get_phonon_tts()
+    if tts is None:
+        return None
+    v = voice or "Easton"  # Default Phonon voice
+    try:
+        os.makedirs(_tts_cache_dir, exist_ok=True)
+        cache_key = hashlib.md5(f"phonon:{v}:{text}".encode("utf-8")).hexdigest()
+        wav_path = os.path.join(_tts_cache_dir, f"{cache_key}.wav")
+        if os.path.exists(wav_path) and os.path.getsize(wav_path) > 0:
+            return wav_path
+        # Phonon API: tts.save(text, path, voice=...)
+        tts.save(text, wav_path, voice=v)
+        return wav_path if os.path.exists(wav_path) else None
+    except Exception as e:  # noqa: BLE001
+        log(f"Phonon synthesis error ({e}), falling back to native say")
+        return None
+
+
 # Long replies are spoken sentence by sentence: the wait before the first word then stays ~1 s however long the reply is
 # (benchmarks/tts_eval/bench_ttfa.py: a 200-word reply took 13 s to synthesize whole, 1.1 s for its first sentence).
 VOICE_TTS_STREAM = os.environ.get("VOICE_TTS_STREAM", "1").strip().lower() in ("1", "true", "yes")
@@ -805,6 +852,17 @@ def say(text: str, blocking: bool = False, voice: str | None = None) -> None:
 
         if VOICE_TTS_ENGINE == "kokoro":
             wav = _synthesize_kokoro(text, voice=voice)
+            if wav and os.path.exists(wav):
+                if blocking:
+                    subprocess.run(["afplay", wav], check=False,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    _say_proc = subprocess.Popen(
+                        ["afplay", wav],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+        elif VOICE_TTS_ENGINE == "phonon":
+            wav = _synthesize_phonon(text, voice=voice)
             if wav and os.path.exists(wav):
                 if blocking:
                     subprocess.run(["afplay", wav], check=False,
