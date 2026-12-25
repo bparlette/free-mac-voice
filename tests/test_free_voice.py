@@ -3118,6 +3118,51 @@ class TestMultiActionChainingAndMLXWhisper(Base):
         self.assertEqual(ws_name, "web_search")
 
 
+class TestGroundingProviders(Base):
+    """2026-12-25: xa11y>=0.17.1 version check + optional Obuntu grounding."""
+
+    def test_parse_grounding_coords_formats(self):
+        self.assertEqual(fv._parse_grounding_coords("512 340"), (512, 340, None))
+        self.assertEqual(fv._parse_grounding_coords("512 340 40"), (512, 340, 40))
+        self.assertEqual(fv._parse_grounding_coords('{"x": 512, "y": 340}'), (512, 340, None))
+        self.assertEqual(fv._parse_grounding_coords('{"x": 0.512, "y": 0.34}'), (512, 340, None))
+        self.assertIsNone(fv._parse_grounding_coords("NONE"))
+        self.assertIsNone(fv._parse_grounding_coords(""))
+        self.assertIsNone(fv._parse_grounding_coords(None))
+        self.assertIsNone(fv._parse_grounding_coords("1500 340"))
+        self.assertIsNone(fv._parse_grounding_coords("over there"))
+
+    def test_version_tuple(self):
+        self.assertEqual(fv._version_tuple("0.17.1"), (0, 17, 1))
+        self.assertLess(fv._version_tuple("0.4.0"), fv.XA11Y_MIN_VERSION)
+        self.assertGreaterEqual(fv._version_tuple("0.17.1"), fv.XA11Y_MIN_VERSION)
+
+    def test_default_vision_provider_is_qwen(self):
+        self.assertEqual(fv.VOICE_VISION_PROVIDER, "qwen3vl")
+
+    def test_obuntu_locate_uses_configured_model(self):
+        with mock.patch.object(fv, "vision_ask", return_value="250 750 60") as va:
+            self.assertEqual(fv._obuntu_locate("the toggle", "/tmp/fake.png"), (250, 750, 60))
+            self.assertEqual(va.call_args.kwargs["model"], fv.VOICE_OBUNTU_MODEL)
+
+    def test_vision_locate_obuntu_first_then_qwen_fallback(self):
+        old = fv.VOICE_VISION_PROVIDER
+        fv.VOICE_VISION_PROVIDER = "obuntu"
+        self.addCleanup(setattr, fv, "VOICE_VISION_PROVIDER", old)
+        # Obuntu hits: qwen vision_ask must not be called for first pass.
+        with mock.patch.object(fv, "capture_screenshot", return_value="/tmp/fake.png"), \
+             mock.patch.object(fv, "_obuntu_locate", return_value=(500, 500, 900)), \
+             mock.patch.object(fv, "vision_ask") as va:
+            self.assertEqual(fv.vision_locate("big window"), (960, 540))
+            va.assert_not_called()
+        # Obuntu misses: falls back to qwen path.
+        with mock.patch.object(fv, "capture_screenshot", return_value="/tmp/fake.png"), \
+             mock.patch.object(fv, "_obuntu_locate", return_value=None), \
+             mock.patch.object(fv, "vision_ask", return_value="500 500 900") as va:
+            self.assertEqual(fv.vision_locate("big window"), (960, 540))
+            va.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
 

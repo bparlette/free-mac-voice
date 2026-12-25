@@ -130,6 +130,20 @@ VOICE_STT_ENGINE = os.environ.get("VOICE_STT_ENGINE", "mlx-whisper").strip().low
 # routing, Q&A, AND screen understanding. 8GB minis: use qwen3-vl:4b instead.
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3-vl:8b")
+# GUI-grounding provider for vision_locate (2026-12-25 tech watch).
+# Default stays qwen3vl (OLLAMA_MODEL above). Set VOICE_VISION_PROVIDER=obuntu
+# to try Obuntu Actor Pro 4B GGUF (2.55GB IQ4_XS+mmproj, llama.cpp/Ollama;
+# vendor ScreenSpot-v2 92.06% single-pass, ScreenSpot-Pro 40.48%/63.19%
+# crop-zoom cascade, OSWorld-G 57.98%/61.17% on RTX 2000 Ada; NO Mac latency
+# published -- measure on the Mac before ever making it the default).
+# Obuntu publishes no Ollama tag; default below is the HF GGUF path Ollama
+# can pull (ollama pull hf.co/obuntu-os/obuntu-actor-pro-4b-GGUF). If your
+# local tag differs (e.g. imported via Modelfile), set VOICE_OBUNTU_MODEL.
+# Any Obuntu failure falls back to the qwen3-vl path automatically.
+VOICE_VISION_PROVIDER = os.environ.get("VOICE_VISION_PROVIDER", "qwen3vl").strip().lower()
+VOICE_OBUNTU_MODEL = os.environ.get(
+    "VOICE_OBUNTU_MODEL", "hf.co/obuntu-os/obuntu-actor-pro-4b-GGUF").strip()
+VOICE_OBUNTU_TIMEOUT = float(os.environ.get("VOICE_OBUNTU_TIMEOUT", "30"))
 # Local fast decision model for sub-100ms intent classification (tev1:0.8b by default, or qwen2.5:1.5b)
 OLLAMA_DECISION_MODEL = os.environ.get("OLLAMA_DECISION_MODEL", "tev1:0.8b").strip()
 # Tier 0.5a embedding model served by Ollama. Empty string = legacy n-gram hashing only.
@@ -2895,6 +2909,28 @@ def act_get_voice() -> None:
 _xa11y_mod = None
 
 
+# xa11y >= 0.17.1 (2026-12-25 tech watch): macOS large-tree queries much
+# faster (Electron 32-node capture ~124ms -> 36ms, [name] button first match
+# 735ms -> 394ms) and window restore right after exiting fullscreen fixed.
+# Release is performance/bugfix only -- App.by_name/locator/elements/press/
+# bounds API unchanged, so no call-site changes. Older versions still work
+# (fallback), just slower; upgrade on the Mac: pip install -U 'xa11y>=0.17.1'
+XA11Y_MIN_VERSION = (0, 17, 1)
+
+
+def _version_tuple(v: str) -> tuple[int, ...]:
+    parts = []
+    for chunk in str(v).split("."):
+        num = ""
+        for ch in chunk:
+            if ch.isdigit():
+                num += ch
+            else:
+                break
+        parts.append(int(num) if num else 0)
+    return tuple(parts)
+
+
 def _load_xa11y():
     """Import xa11y lazily; return None (once) if not installed."""
     global _xa11y_mod
@@ -2903,10 +2939,21 @@ def _load_xa11y():
             import xa11y as _m
 
             _xa11y_mod = _m
+            try:
+                from importlib.metadata import version as _pkg_version
+                ver = _pkg_version("xa11y")
+                if _version_tuple(ver) < XA11Y_MIN_VERSION:
+                    log(f"xa11y {ver} is older than 0.17.1 -- UI clicks work "
+                        "but large-tree queries are slower; upgrade with: "
+                        "pip install -U 'xa11y>=0.17.1'")
+                else:
+                    log(f"xa11y {ver} loaded")
+            except Exception:  # noqa: BLE001 - version check is advisory only
+                pass
         except ImportError:
             _xa11y_mod = False
-            log("xa11y not installed — UI-click commands disabled "
-                "(pip install xa11y)")
+            log("xa11y not installed -- UI-click commands disabled "
+                "(pip install 'xa11y>=0.17.1')")
     return _xa11y_mod or None
 
 
@@ -3646,7 +3693,9 @@ def prepare_vision_image(image_path: str, max_dimension: int = 800) -> str:
 
 def vision_ask(question: str, image_path: str,
                prefill: str | None = None,
-               max_dimension: int = 800) -> str | None:
+               max_dimension: int = 800,
+               model: str | None = None,
+               timeout: float = 30) -> str | None:
     """Ask the local vision-language model about a screenshot.
 
     Returns the model's text or None on failure. Downscales with native sips
@@ -3655,7 +3704,9 @@ def vision_ask(question: str, image_path: str,
     preamble on open-ended questions.
     """
     global _ollama_ok
-    if _ollama_ok is False:
+    # An explicit alternate model (Obuntu) still gets its chance even if the
+    # default qwen3-vl path was marked unreachable earlier.
+    if _ollama_ok is False and model is None:
         return None
     ready_path = prepare_vision_image(image_path, max_dimension=max_dimension)
     try:
@@ -3668,7 +3719,7 @@ def vision_ask(question: str, image_path: str,
     if prefill:
         messages.append({"role": "assistant", "content": prefill})
     body = {
-        "model": OLLAMA_MODEL,
+        "model": model or OLLAMA_MODEL,
         "keep_alive": "60m",
         "think": False,
         "options": {"temperature": 0, "num_predict": 250, "num_ctx": 4096},
@@ -3681,13 +3732,16 @@ def vision_ask(question: str, image_path: str,
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.load(r)
         _ollama_ok = True
     except Exception as e:  # noqa: BLE001
-        _ollama_ok = False
-        note_error("vision model unavailable")
-        log(f"vision model unavailable: {e}")
+        if model is None:
+            # Only the default model's failure poisons the health cache;
+            # an optional provider (Obuntu) failing must not disable qwen.
+            _ollama_ok = False
+            note_error("vision model unavailable")
+        log(f"vision model unavailable ({model or OLLAMA_MODEL}): {e}")
         return None
     msg = data.get("message", {})
     content = msg.get("content", "").strip()
@@ -3837,7 +3891,8 @@ def act_status() -> None:
 
 
 def _refine_click(path: str, name: str, x: int, y: int,
-                  sw: int, sh: int, box: int = 480) -> tuple[int, int]:
+                  sw: int, sh: int, box: int = 480,
+                  model: str | None = None) -> tuple[int, int]:
     """Second vision pass: crop a `box`-px region around (x, y), ask the model
     for the target's center *within the crop*, map back to screen pixels.
 
@@ -3864,6 +3919,8 @@ def _refine_click(path: str, name: str, x: int, y: int,
             f"element's center as 0-1000 fractions of THIS cropped image "
             f"(example: 512 340). If it is not clearly visible, reply exactly: NONE",
             crop_path,
+            model=model,
+            timeout=VOICE_OBUNTU_TIMEOUT if model else 30,
         )
         m = re.match(r"\s*(\d{1,4})\s+(\d{1,4})\s*", loc or "")
         if not m:
@@ -3880,6 +3937,71 @@ def _refine_click(path: str, name: str, x: int, y: int,
         return x, y
 
 
+def _parse_grounding_coords(text: str | None) -> tuple[int, int, int | None] | None:
+    """Parse a GUI-grounding reply into (x, y, size|None) on a 0-1000 scale.
+
+    Accepts the house format "512 340" / "512 340 40", JSON like
+    {"x": 512, "y": 340} (0-1000) or {"x": 0.512, "y": 0.34} (0-1 floats,
+    GUI-Owl style), and returns None for NONE/empty/unparseable/out-of-range.
+    """
+    if not text:
+        return None
+    t = text.strip()
+    if not t or t.upper().startswith("NONE"):
+        return None
+    m = re.search(r"\{[^}]*\}", t)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            x, y = float(obj["x"]), float(obj["y"])
+            size = obj.get("size", obj.get("s"))
+            size = float(size) if size is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+        if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and (x or y):
+            x, y = x * 1000, y * 1000
+            size = size * 1000 if size is not None and size <= 1.0 else size
+        if not (0 <= x <= 1000 and 0 <= y <= 1000):
+            return None
+        return int(round(x)), int(round(y)), (int(round(size)) if size else None)
+    m = re.match(r"\s*(\d{1,4})[\s,]+(\d{1,4})(?:[\s,]+(\d{1,4}))?\s*$", t)
+    if not m:
+        return None
+    fx, fy = int(m.group(1)), int(m.group(2))
+    if not (0 <= fx <= 1000 and 0 <= fy <= 1000):
+        return None
+    return fx, fy, (int(m.group(3)) if m.group(3) else None)
+
+
+def _obuntu_locate(name: str, path: str) -> tuple[int, int, int | None] | None:
+    """First-pass GUI grounding via Obuntu Actor Pro 4B (optional provider).
+
+    Returns (fx, fy, size) on the 0-1000 scale, or None on any failure so the
+    caller falls back to qwen3-vl. Only reached when
+    VOICE_VISION_PROVIDER=obuntu; default provider is unchanged.
+    """
+    if not VOICE_OBUNTU_MODEL:
+        log("Obuntu provider selected but VOICE_OBUNTU_MODEL is empty -- "
+            "set it to your local Ollama tag; falling back to qwen3-vl")
+        return None
+    loc = vision_ask(
+        f"In this macOS screenshot, find the clickable UI element best "
+        f"matching '{name}'. Reply with ONLY three integers X Y S -- the "
+        f"element's center as 0-1000 fractions of screen width and height "
+        f"(example: 512 340), and S, the element's approximate width as a "
+        f"0-1000 fraction of screen width. If it is not clearly visible, "
+        f"reply exactly: NONE",
+        path,
+        model=VOICE_OBUNTU_MODEL,
+        timeout=VOICE_OBUNTU_TIMEOUT,
+    )
+    parsed = _parse_grounding_coords(loc)
+    if parsed is None:
+        log(f"Obuntu locate: no usable coords for {name!r} ({loc!r}); "
+            "falling back to qwen3-vl")
+    return parsed
+
+
 def vision_locate(name: str) -> tuple[int, int] | None:
     """Locate a UI element by screenshot vision; return pixel (x, y) or None.
 
@@ -3894,25 +4016,32 @@ def vision_locate(name: str) -> tuple[int, int] | None:
     path = capture_screenshot()
     if not path:
         return None
-    loc = vision_ask(
-        f"In this macOS screenshot, find the clickable UI element best "
-        f"matching '{name}'. Reply with ONLY three integers X Y S — the "
-        f"element's center as 0-1000 fractions of screen width and height "
-        f"(example: 512 340), and S, the element's approximate width as a "
-        f"0-1000 fraction of screen width (example: 40 for a small button, "
-        f"300 for a large window). If it is not clearly visible, reply "
-        f"exactly: NONE",
-        path,
-    )
-    if not loc:
-        return None
-    m = re.match(r"\s*(\d{1,4})\s+(\d{1,4})(?:\s+(\d{1,4}))?\s*", loc)
-    if not m:
-        log(f"vision locate: unparseable location {loc!r}")
-        return None
-    fx, fy = int(m.group(1)), int(m.group(2))
-    if not (0 <= fx <= 1000 and 0 <= fy <= 1000):
-        return None
+    # Optional Obuntu grounding provider (VOICE_VISION_PROVIDER=obuntu).
+    # Default qwen3vl path below is unchanged; Obuntu failure falls through.
+    refine_model = None
+    parsed = None
+    if VOICE_VISION_PROVIDER == "obuntu":
+        parsed = _obuntu_locate(name, path)
+        if parsed is not None:
+            refine_model = VOICE_OBUNTU_MODEL
+    if parsed is None:
+        loc = vision_ask(
+            f"In this macOS screenshot, find the clickable UI element best "
+            f"matching '{name}'. Reply with ONLY three integers X Y S — the "
+            f"element's center as 0-1000 fractions of screen width and height "
+            f"(example: 512 340), and S, the element's approximate width as a "
+            f"0-1000 fraction of screen width (example: 40 for a small button, "
+            f"300 for a large window). If it is not clearly visible, reply "
+            f"exactly: NONE",
+            path,
+        )
+        if not loc:
+            return None
+        parsed = _parse_grounding_coords(loc)
+        if parsed is None:
+            log(f"vision locate: unparseable location {loc!r}")
+            return None
+    fx, fy, size_frac = parsed
     try:
         from AppKit import NSScreen
         f = NSScreen.mainScreen().frame()
@@ -3921,12 +4050,12 @@ def vision_locate(name: str) -> tuple[int, int] | None:
         sw, sh = 1920, 1080
     x = min(max(int(fx / 1000 * sw), 0), sw - 1)
     y = min(max(int(fy / 1000 * sh), 0), sh - 1)
-    size_px = int(m.group(3)) / 1000 * sw if m.group(3) else 0
+    size_px = size_frac / 1000 * sw if size_frac else 0
     if size_px >= 480:  # fills the refinement crop: center can't miss
         log(f"vision locate: large target (~{int(size_px)}px), "
             f"skipping refinement for {name!r}")
         return x, y
-    return _refine_click(path, name, x, y, sw, sh)
+    return _refine_click(path, name, x, y, sw, sh, model=refine_model)
 
 
 def vision_click(name: str) -> bool:

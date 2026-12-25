@@ -179,7 +179,12 @@ Screen queries and UI control locate follow a fast-path additive cascade:
    - **Ambiguity protection**: When multiple identical or near-identical controls are found across disparate coordinates, it safely clarifies ("I found multiple items matching X. Which one did you want?") rather than misclicking.
    - **Iconographic fallback**: Purely iconographic targets ("the red circle") score 0 in OCR and gracefully fall through to `vision_locate()`.
 
-3. **Local VLM Fallback (`qwen3-vl:8b`)**:
+3. **Local VLM Fallback (`qwen3-vl:8b`, default; optional Obuntu grounding)**:
+   `vision_locate()` grounding defaults to qwen3-vl. Setting
+   `VOICE_VISION_PROVIDER=obuntu` tries Obuntu Actor Pro 4B GGUF first
+   (vendor ScreenSpot numbers, no Mac latency published — see
+   `TECH-WATCH-NOTES.md`) with automatic fallback to qwen3-vl on any
+   failure. Screen description and Tier 1 routing stay on qwen3-vl.
    - **Describe Screen (800px)**: Empirical benchmarks measured 11.58s $p50$ at 640px vs 11.36s at 800px. Prompt evaluation and fixed inference overhead dominate over token count; the codebase uses a single unified 800px downscaled path (`.opt.jpg`), eliminating dimension-keyed cache fragmentation with zero fidelity loss.
    - **Locate Element (800px)**: Retains the measured 800px fidelity sweet spot for precise coordinate extraction, skipping the second crop pass when the target is large ($\ge 480\text{px}$).
    - **Vision ThreadPool for `--always` Mode**: In continuous listening mode, VLM inferences are shunted to a background single-worker `ThreadPoolExecutor`. It speaks an immediate "Looking..." acknowledgment and delivers the response when ready, ensuring 11–21s inferences never deafen the microphone loop.
